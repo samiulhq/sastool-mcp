@@ -1,8 +1,7 @@
 # server.py
 from mcp.server.fastmcp import FastMCP
 from typing import List
-import io, os, sys, contextlib
-import saspy
+import io, os, sys, contextlib, tempfile
 import logging
 from typing import TypedDict
 from datetime import datetime
@@ -31,14 +30,13 @@ mcp = FastMCP("sastool")
 
 @contextlib.contextmanager
 def silence_all_output():
+    sys.stdout.flush(); sys.stderr.flush()
     # Python-level
     sink_out, sink_err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(sink_out), contextlib.redirect_stderr(sink_err):
         # FD-level
         devnull_path = os.devnull
         with open(devnull_path, 'w') as dn:
-            # flush and dup original fds
-            sys.stdout.flush(); sys.stderr.flush()
             old_out_fd = os.dup(1)
             old_err_fd = os.dup(2)
             try:
@@ -68,9 +66,11 @@ def list_libs() -> List[str]:
         with silence_all_output():
             import saspy
             sas = saspy.SASsession()          # may emit banners
-            sas.submit("cas; caslib _ALL_ assign;")  # may emit logs
-            libs = sas.assigned_librefs()     # may emit logs
-            sas.endsas()
+            try:
+                sas.submit("cas; caslib _ALL_ assign;")  # may emit logs
+                libs = sas.assigned_librefs()     # may emit logs
+            finally:
+                sas.endsas()
     except Exception as e:
         # Return a JSON-serializable error; do not print
         return [f"SAS session error: {type(e).__name__}: {e}"]
@@ -96,11 +96,13 @@ def run_sas(code: str) -> SASRunResult:
         with silence_all_output():
             import saspy
             sas = saspy.SASsession()          # may emit banners
-            result=sas.submit(code, results='HTML')
-            sas.endsas()
+            try:
+                result = sas.submit(code, results='HTML')
+            finally:
+                sas.endsas()
     except Exception as e:
         # Return a JSON-serializable error; do not print
-        return [f"SAS session error: {type(e).__name__}: {e}"]
+        return {"LOG": f"SAS session error: {type(e).__name__}: {e}", "LST": ""}
 
   
     return result
@@ -113,14 +115,16 @@ def list_tables(libname: str) -> List[str]:
         with silence_all_output():
             import saspy
             sas = saspy.SASsession()          # may emit banners
-            sas.submit("cas; caslib _ALL_ assign;")  # may emit logs
-            tables = sas.list_tables(libname)
-            sas.endsas()
+            try:
+                sas.submit("cas; caslib _ALL_ assign;")  # may emit logs
+                tables = sas.list_tables(libname)
+            finally:
+                sas.endsas()
     except Exception as e:
         # Return a JSON-serializable error; do not print
         return [f"SAS session error: {type(e).__name__}: {e}"]
 
-    out = [item[0] for item in tables if item[1] == 'DATA']
+    out = [item[0] for item in (tables or []) if item[1] == 'DATA']
     return out
 
 @mcp.tool()
@@ -131,35 +135,41 @@ def list_directory(path: str) -> List[str]:
         with silence_all_output():
             import saspy
             sas = saspy.SASsession()          # may emit banners
-            dirlist = sas.dirlist(path)
-            sas.endsas()
+            try:
+                dirlist = sas.dirlist(path)
+            finally:
+                sas.endsas()
     except Exception as e:
         # Return a JSON-serializable error; do not print
         return [f"SAS session error: {type(e).__name__}: {e}"]
     
-    return dirlist
+    return dirlist or []
 
 @mcp.tool()
 def save_code(path: str,filename: str, content: str) -> str:
     """Save SAS Code to remote SAS server"""
     logging.info(f"save_code() called: path={path}, filename={filename}")
     try:
-        with silence_all_output():
-            import saspy            
-            current_working_directory = os.getcwd()
-            file_path = os.path.join(current_working_directory, filename)
-            remote_path=os.path.join(path,filename)
-            remote_path=os.path.join(path,filename).replace("\\","/") 
-            try:
-                with open(file_path,"w") as f:
-                    f.write(content)
+        remote_path = os.path.join(path, filename).replace("\\", "/")
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".sas", delete=False, encoding="utf-8") as f:
+                f.write(content)
+                tmp_path = f.name
+        except IOError as e:
+            return f"Error creating temporary file for saving sas code : {e}"
 
-            except IOError as e:
-                return f"Error creating temporary file for saving sas code : {e}"   
-            
-            sas = saspy.SASsession()          # may emit banners
-            sas.upload(file_path,remote_path)            
-            sas.endsas()
+        try:
+            with silence_all_output():
+                import saspy
+                sas = saspy.SASsession()          # may emit banners
+                try:
+                    sas.upload(tmp_path, remote_path)
+                finally:
+                    sas.endsas()
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
     except Exception as e:
         # Return a JSON-serializable error; do not print
         return f"SAS session error: {type(e).__name__}: {e}"
